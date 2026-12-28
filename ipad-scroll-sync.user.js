@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iPad Scroll Sync
-// @description  Menyinkronkan scroll dua jendela Safari yang tampil berdampingan di iPad.
-// @version      1.0.0
+// @description  Keeps two side-by-side Safari windows on iPad in step: scrolling and Next/Previous buttons.
+// @version      1.1.0
 // @author       Fihaa
 // @license      MIT
 // @namespace    https://github.com/Holymaiden/ipad-scroll-sync
@@ -19,29 +19,35 @@
   "use strict";
   if (window.top !== window.self) return;
 
-  // Nama kunci penyimpanan. Userscripts menambahkan awalan "<nama file>---".
-  const KEY = { state: "iss.state", scroll: "iss.scroll", beat: "iss.beat", place: "iss.place" };
+  // Storage keys. Userscripts prefixes them with "<file name>---".
+  const KEY = {
+    state: "iss.state",
+    scroll: "iss.scroll",
+    beat: "iss.beat",
+    click: "iss.click",
+    place: "iss.place",
+  };
 
-  const PEER_TTL = 8000; // jendela lain dianggap hilang setelah ini (ms)
-  const WRITE_GAP = 40; // jeda minimum antar penulisan ke penyimpanan (ms)
+  const PEER_TTL = 8000; // other windows count as gone after this (ms)
+  const WRITE_GAP = 40; // minimum gap between storage writes (ms)
   const ID = Math.random().toString(36).slice(2, 10);
 
-  // Status bersama semua jendela. `a` = waktu perubahan terakhir, sekaligus
-  // penanda titik nol untuk mode "jarak".
-  let S = { on: false, mode: "percent", a: 0 };
+  // State shared by all windows. `a` is the time of the last change and also
+  // identifies the zero point used by distance mode.
+  let S = { on: false, mode: "percent", click: "off", a: 0 };
 
   const now = () => Date.now();
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ---------------------------------------------------------------- scroller
+  // Scroller
 
-  let main = null; // elemen yang di-scroll di jendela ini
+  let main = null; // the element being scrolled in this window
   let mainCheckedAt = 0;
 
   const root = () => document.scrollingElement || document.documentElement;
   const maxTop = (el) => Math.max(0, el.scrollHeight - el.clientHeight);
-  const topOf = (el) => clamp(el.scrollTop, 0, maxTop(el)); // buang efek karet iOS
+  const topOf = (el) => clamp(el.scrollTop, 0, maxTop(el)); // drops iOS rubber-banding
 
   function isScrollable(el) {
     if (maxTop(el) < 50) return false;
@@ -54,7 +60,7 @@
     return r.width * r.height >= innerWidth * innerHeight * 0.4;
   }
 
-  // Banyak aplikasi web men-scroll sebuah <div>, bukan halamannya.
+  // Many web apps scroll a <div> instead of the page.
   function findScroller() {
     if (isScrollable(root())) return root();
     let best = null;
@@ -87,25 +93,24 @@
     return main;
   }
 
-  // ------------------------------------------------------------ siapa memimpin
+  // Leadership
   //
-  // Hanya jendela yang digerakkan pengguna yang mengirim posisi. Setiap kali
-  // sebuah jendela mengambil alih, ia memakai `epoch` baru (jam perangkat yang
-  // sama untuk semua jendela), dan pesan dengan epoch lebih lama diabaikan.
-  // Inilah yang mencegah kiri dan kanan saling memicu tanpa henti.
+  // Only the window moved by the user sends its position. Taking over starts a
+  // new `epoch` (all windows share the device clock) and messages from older
+  // epochs are ignored, so the two sides never keep triggering each other.
 
   let leading = false;
   let epoch = 0;
   let seq = 0;
   let seenSeq = 0;
   let touching = false;
-  let intent = false; // ada sentuhan/roda/keyboard yang belum disusul pesan lain
+  let intent = false; // touch, wheel or key input not yet followed by a remote message
   let lastRemote = 0;
-  let held = null; // posisi yang datang saat jari masih menempel
-  let expected = null; // posisi yang kita pasang sendiri, bukan oleh pengguna
+  let held = null; // position received while a finger is down
+  let expected = null; // position set by us rather than by the user
   let heightAtApply = -1;
 
-  let anchor = null; // titik nol mode "jarak" di jendela ini
+  let anchor = null; // zero point of distance mode in this window
   let lastDelta = 0;
 
   function lead() {
@@ -129,7 +134,7 @@
     if (!(el instanceof Element)) return;
 
     if (el !== scroller()) {
-      // Pengguna men-scroll area besar lain: jadikan itu yang disinkronkan.
+      // The user scrolled another large area, so sync that one instead.
       if (!intent || !isScrollable(el) || !isLarge(el)) return;
       main = el;
       anchor = null;
@@ -139,8 +144,8 @@
     if (expected !== null && Math.abs(el.scrollTop - expected) <= 1.5) return;
 
     if (!leading) {
-      // Ketuk bilah status untuk ke atas tidak menghasilkan event sentuh, jadi
-      // pergerakan tanpa sebab lain juga dihitung sebagai milik pengguna.
+      // Tapping the status bar scrolls to the top without a touch event, so
+      // otherwise unexplained movement counts as the user's too.
       const unexplained =
         now() - lastRemote > 500 && el.scrollHeight === heightAtApply && gliding === 0;
       if (!intent && !unexplained) return;
@@ -173,7 +178,7 @@
     });
   }
 
-  // ----------------------------------------------------------- mengikuti posisi
+  // Following
 
   let gliding = 0;
   let glidePos = 0;
@@ -190,8 +195,7 @@
     heightAtApply = el.scrollHeight;
   }
 
-  // Pesan antar-situs datang lebih jarang dari 60x per detik, jadi geraknya
-  // dihaluskan supaya tidak tampak melompat.
+  // Cross-site messages arrive at less than 60 per second, so ease between them.
   function glide() {
     const el = scroller();
     const gap = glideTarget - glidePos;
@@ -203,8 +207,8 @@
   function follow(msg, viaChannel) {
     if (!S.on || document.hidden || msg.a !== S.a) return;
     if (msg.e < epoch) {
-      // Jendela lain belum tahu kita yang memimpin (pesan kita bisa tertimpa
-      // di penyimpanan), jadi kirim ulang posisi sampai ia mengalah.
+      // The other window missed that we lead (our message can be overwritten in
+      // storage), so resend until it yields.
       if (leading) queueSend();
       return;
     }
@@ -214,9 +218,9 @@
     epoch = msg.e;
     seenSeq = msg.n;
     lastRemote = now();
-    // Jari di jendela ini tidak dilawan. Karena `leading` sudah dilepas, gerakan
-    // jari berikutnya mengambil alih lagi dengan epoch yang lebih baru; bila
-    // tidak bergerak lagi, posisi yang ditahan dipasang saat jari diangkat.
+    // Never fight a finger on this window. `leading` is already released, so the
+    // next finger movement takes over with a newer epoch. If it does not move
+    // again, the held position is applied when the finger lifts.
     held = touching ? { msg, viaChannel } : null;
     if (!touching) moveTo(msg, viaChannel);
   }
@@ -250,12 +254,12 @@
     }
   }
 
-  // ------------------------------------------------------- komunikasi antarjendela
+  // Messaging
   //
-  // Situs sama  : BroadcastChannel, langsung.
-  // Situs beda  : penyimpanan Userscripts. Perubahannya didengar lewat
-  //               browser.storage.onChanged bila ada, dengan polling sebagai
-  //               cadangan karena Userscripts tidak menjanjikan akses itu.
+  // Same site: BroadcastChannel.
+  // Different sites: Userscripts storage, observed through
+  // browser.storage.onChanged when available. Userscripts does not document
+  // that access, so polling is the fallback.
 
   let channel = null;
   let pushWorks = false;
@@ -266,9 +270,10 @@
     if (!msg || typeof msg !== "object" || msg.from === ID) return;
     if (kind === "state") return adoptState(msg);
     if (kind === "place") return ui.move(msg);
+    if (kind === "click") return receiveClick(msg);
     if (typeof msg.from !== "string" || !Number.isFinite(msg.d)) return;
 
-    if (!(msg.t >= wokeAt)) return; // kabar dari sebelum halaman ini tampil
+    if (!(msg.t >= wokeAt)) return; // sent before this page was shown
 
     if (kind === "beat") {
       if (!S.on) return;
@@ -298,7 +303,7 @@
     for (const [id, p] of peers) if (now() - p.t > PEER_TTL) peers.delete(id);
   }
 
-  // Penyimpanan tidak perlu disentuh bila semua jendela lain satu situs.
+  // Storage is not needed when every other window is on the same site.
   function needsStorage() {
     prunePeers();
     return peers.size === 0 || [...peers.values()].some((p) => !p.direct);
@@ -308,12 +313,12 @@
     try {
       if (channel) channel.postMessage({ kind, msg });
     } catch {
-      /* kanal sudah tertutup */
+      /* channel already closed */
     }
   }
 
-  // Satu penulisan pada satu waktu; nilai yang menunggu selalu yang terbaru,
-  // sehingga posisi akhir tidak pernah hilang.
+  // One write at a time. Only the newest value waits, so the final position is
+  // never lost.
   const pending = {};
   const writing = {};
   async function store(kind, msg) {
@@ -328,7 +333,7 @@
         await sleep(WRITE_GAP);
       }
     } catch (error) {
-      console.error("[Scroll Sync] gagal menulis:", error);
+      console.error("[Scroll Sync] write failed:", error);
     } finally {
       writing[kind] = false;
     }
@@ -364,12 +369,12 @@
       const values = await Promise.all(kinds.map((k) => GM.getValue(KEY[k])));
       kinds.forEach((k, i) => receive(k, values[i], false));
     } catch (error) {
-      console.error("[Scroll Sync] gagal membaca:", error);
+      console.error("[Scroll Sync] read failed:", error);
     }
   }
 
   let polling = false;
-  let pollNow = () => {}; // bangunkan loop lebih awal saat status berubah
+  let pollNow = () => {}; // wakes the loop early when the state changes
   const nap = (ms) =>
     new Promise((resolve) => {
       pollNow = resolve;
@@ -381,7 +386,7 @@
     polling = true;
     while (!document.hidden) {
       if (S.on) {
-        await pull("state", "beat", "scroll");
+        await pull("state", "beat", "scroll", "click");
         const relyOnPolling = !pushWorks && needsStorage();
         await nap(!relyOnPolling ? 800 : peers.size ? 80 : 200);
       } else {
@@ -401,7 +406,7 @@
 
   async function beatLoop() {
     for (;;) {
-      // Jeda acak supaya dua jendela tidak terus menulis bersamaan.
+      // Random delay so two windows do not keep writing at the same moment.
       await sleep(2000 + Math.random() * 1000);
       prunePeers();
       beat();
@@ -409,7 +414,269 @@
     }
   }
 
-  // ------------------------------------------------------------------- status
+  // Click sync
+  //
+  // Sends what the button means, not where it was tapped: "Next" in one window
+  // looks for the next button in the other, even if the site, language or layout
+  // differs. Mirrored clicks have isTrusted = false, so they never echo back.
+
+  const CLICK_MODES = ["off", "next", "all"];
+  const CLICKABLE =
+    'a[href], button, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], ' +
+    '[onclick], input[type="button"], input[type="submit"], input[type="image"]';
+
+  const NOUN =
+    "(?:page|chapter|chap|ch|episode|ep|post|article|slide|image|photo|section|part|topic|lesson|" +
+    "step|unit|module|question|issue|halaman|laman|bab|artikel|gambar|foto|soal|materi|bagian|langkah)";
+  const WORD = {
+    next: "(?:next|berikut(?:nya)?|selanjutnya|lanjut|siguiente|suivante?|weiter|pr[oó]xim[oa])",
+    prev: "(?:prev(?:ious)?|sebelum(?:nya)?|anterior|pr[eé]c[eé]dente?|zurück)",
+  };
+  const CJK = {
+    next: /^(?:次(?:へ|の.{1,4}|ページ)?|下一?(?:页|頁|章|话|話|集|篇|个|個)|다음(?: ?(?:화|페이지|글))?)$/,
+    prev: /^(?:前(?:へ|の.{1,4}|ページ)|上一?(?:页|頁|章|话|話|集|篇|个|個)|이전(?: ?(?:화|페이지|글))?)$/,
+  };
+  const pattern = (dir) => ({
+    exact: new RegExp(`^(?:go to |ke )?(?:the )?(?:${NOUN} )?${WORD[dir]}(?: ${NOUN})?$`, "i"),
+    lead: new RegExp(`^${WORD[dir]}(?=[ :])`, "i"),
+    arrow: dir === "next" ? /^[›→>▶❯⟩]$/ : /^[‹←<◀❮⟨]$/,
+    icon: new RegExp(`(?:chevron|arrow|angle|caret) (?:\\w+ )?${dir === "next" ? "right" : "left"}`),
+    rel: dir === "next" ? /(?:^|\s)next(?:\s|$)/i : /(?:^|\s)prev(?:ious)?(?:\s|$)/i,
+    token: dir === "next" ? /(?:^| )next(?: |$)/ : /(?:^| )prev(?:ious)?(?: |$)/,
+  });
+  const DIRECTION = { next: pattern("next"), prev: pattern("prev") };
+  const SLIDER = /(?:^| )(?:swiper|slick|carousel|slider|slide|splide|flickity|glide|image|photo|gambar|foto)(?: |$)/;
+
+  const clean = (text) => (text || "").replace(/\s+/g, " ").trim().slice(0, 80);
+
+  function namesOf(el) {
+    const image = el.querySelector("img[alt]");
+    return [
+      el.innerText,
+      el.localName === "input" ? el.value : "",
+      el.getAttribute("aria-label"),
+      el.getAttribute("title"),
+      image && image.alt,
+    ]
+      .map(clean)
+      .filter(Boolean);
+  }
+  const nameOf = (el) => (namesOf(el)[0] || "").toLowerCase();
+
+  // Words from class and id, such as "btnNext" or "fa-chevron-right".
+  function tokensOf(el) {
+    const icon = el.querySelector("svg, i");
+    return [el, icon]
+      .filter(Boolean)
+      .flatMap((e) => [e.getAttribute("class"), e.id, e.getAttribute("data-icon")])
+      .join(" ")
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .toLowerCase()
+      .replace(/[^a-z]+/g, " ");
+  }
+
+  // Detects next/previous buttons. A higher score means more certain.
+  function direction(el) {
+    const names = namesOf(el);
+    const tokens = tokensOf(el);
+    let best = null;
+    for (const dir of ["next", "prev"]) {
+      const p = DIRECTION[dir];
+      let score = p.rel.test(el.getAttribute("rel") || "") ? 4 : 0;
+      for (const name of names) {
+        const bare = clean(name.replace(/[‹›«»←→<>▶◀❮❯⟨⟩|.…:]+(?=\s|$)|(?:^|\s)[‹›«»←→<>▶◀❮❯⟨⟩|]+/g, " "));
+        if (p.exact.test(bare) || CJK[dir].test(bare)) score = Math.max(score, 4);
+        else if (p.arrow.test(name) || p.lead.test(bare)) score = Math.max(score, 2);
+      }
+      const wordless = !names.some((name) => /[\p{L}\p{N}]/u.test(name));
+      if (wordless && (p.token.test(tokens) || p.icon.test(tokens))) score = Math.max(score, 2);
+      if (score && (!best || score > best.score)) best = { dir, score };
+    }
+    if (best) best.slider = SLIDER.test(`${tokens} ${names.join(" ").toLowerCase()}`);
+    return best;
+  }
+
+  function isVisible(el) {
+    return el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  }
+
+  // POST forms, downloads and new tabs are never mirrored: they could submit
+  // twice or be blocked by Safari.
+  function canMirror(el) {
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+    if (el.localName === "a") {
+      if (el.hasAttribute("download")) return false;
+      if (el.target && el.target !== "_self" && el.target !== "_top") return false;
+      if (el.protocol && !/^(?:https?|javascript):$/.test(el.protocol)) return false;
+    }
+    const submits = el.form && (el.type === "submit" || el.type === "image");
+    return !(submits && (el.getAttribute("formmethod") || el.form.method).toLowerCase() === "post");
+  }
+
+  function clickedElement(event) {
+    const path = event.composedPath().filter((e) => e instanceof Element);
+    const known = path.find((e) => e.matches(CLICKABLE));
+    if (known) return known;
+    // A <div> turned into a button by JavaScript usually has a pointer cursor.
+    let found = null;
+    for (const e of path) {
+      if (e === document.body || getComputedStyle(e).cursor !== "pointer") break;
+      found = e;
+    }
+    return found;
+  }
+
+  function pathOf(el) {
+    if (el.getRootNode() !== document) return null;
+    const steps = [];
+    for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
+      let nth = 1;
+      for (let s = e.previousElementSibling; s; s = s.previousElementSibling) {
+        if (s.localName === e.localName) nth++;
+      }
+      steps.unshift(`${CSS.escape(e.localName)}:nth-of-type(${nth})`);
+    }
+    return `html > ${steps.join(" > ")}`;
+  }
+
+  // Page address without the language code, so /en/ch-1 and /id/ch-1 match.
+  const pageKey = () =>
+    location.host + location.pathname.replace(/\/[a-z]{2}(?:-[a-z]{2})?(?=\/|$)/gi, "");
+
+  const usable = (el) => isVisible(el) && canMirror(el);
+  const sameName = (name) =>
+    name ? [...document.querySelectorAll(CLICKABLE)].filter((el) => nameOf(el) === name && usable(el)) : [];
+
+  // Time of the last click this tab handled. Kept per tab so a click that arrives
+  // during navigation can be caught up.
+  const SEEN = "ipad-scroll-sync.click";
+  let clickSeen = 0;
+  try {
+    clickSeen = Number(sessionStorage.getItem(SEEN)) || 0;
+  } catch {
+    /* session storage is blocked */
+  }
+  function rememberClick(t) {
+    clickSeen = t;
+    try {
+      sessionStorage.setItem(SEEN, String(t));
+    } catch {
+      /* session storage is blocked */
+    }
+  }
+
+  // After a link is pressed the old page stays alive until the new one arrives.
+  // It must not send or consume clicks meanwhile; the new page catches up
+  // through `missedWhileLoading`.
+  let leavingUntil = 0;
+  function noteLeaving(el, event) {
+    const link = el.closest("a[href]");
+    if (!link || !event || event.defaultPrevented || !/^https?:$/.test(link.protocol)) return;
+    const bare = (url) => url.split("#")[0];
+    if (bare(link.href) !== bare(location.href)) leavingUntil = now() + 10000;
+  }
+
+  function press(el) {
+    let event = null;
+    const grab = (e) => (event = e);
+    window.addEventListener("click", grab, true);
+    el.click();
+    window.removeEventListener("click", grab, true);
+    noteLeaving(el, event);
+  }
+
+  function onClick(event) {
+    if (now() < leavingUntil) return;
+    if (!S.on || S.click === "off" || !event.isTrusted || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || onOwnUi(event)) return;
+    const el = clickedElement(event);
+    if (!el || !canMirror(el)) return;
+    const found = direction(el);
+    if (!found && S.click !== "all") return;
+
+    const name = nameOf(el);
+    const twins = found ? [] : sameName(name);
+    const msg = {
+      from: ID,
+      t: Math.max(now(), clickSeen + 1),
+      dir: found ? found.dir : null,
+      slider: !!found?.slider,
+      name,
+      index: twins.indexOf(el),
+      count: twins.length,
+      path: pathOf(el),
+      page: pageKey(),
+    };
+    rememberClick(msg.t);
+    cast("click", msg);
+    store("click", msg);
+    setTimeout(noteLeaving, 0, el, event);
+  }
+
+  function receiveClick(msg) {
+    if (!S.on || S.click === "off" || document.hidden || now() < leavingUntil) return;
+    if (!Number.isFinite(msg.t) || msg.t <= clickSeen) return;
+    if (msg.dir !== "next" && msg.dir !== "prev" && S.click !== "all") return;
+    const missedWhileLoading = clickSeen > 0 && now() - clickSeen < 15000 && now() - msg.t < 10000;
+    if (!(msg.t >= wokeAt) && !missedWhileLoading) return;
+    rememberClick(msg.t);
+    mirrorClick(msg);
+  }
+
+  function findTarget(msg) {
+    let twin = null;
+    if (typeof msg.path === "string" && msg.page === pageKey()) {
+      try {
+        twin = document.querySelector(msg.path);
+      } catch {
+        /* invalid path */
+      }
+    }
+
+    if (msg.dir) {
+      let best = null;
+      let bestScore = 0;
+      for (const el of document.querySelectorAll(CLICKABLE)) {
+        const found = direction(el);
+        if (!found || found.dir !== msg.dir || found.slider !== msg.slider) continue;
+        const score = found.score + (nameOf(el) === msg.name ? 1 : 0) + (el === twin ? 2 : 0);
+        if (score > bestScore && usable(el)) [best, bestScore] = [el, score];
+      }
+      return best;
+    }
+
+    if (twin && usable(twin)) return twin;
+    const same = sameName(msg.name);
+    if (same.length === 1) return same[0];
+    return same.length === msg.count ? same[msg.index] || null : null;
+  }
+
+  // Sites without a recognizable button often declare the next page in <head>.
+  function headLink(msg) {
+    if (!msg.dir || msg.slider) return null;
+    const link = document.querySelector(`link[rel~="${msg.dir}"][href]`);
+    return link && new URL(link.href).origin === location.origin ? link.href : null;
+  }
+
+  let clickJob = 0;
+  async function mirrorClick(msg) {
+    const job = ++clickJob;
+    // Buttons can appear late on pages rendered by JavaScript.
+    for (let i = 0; i < 12; i++) {
+      const target = findTarget(msg);
+      if (target) return press(target);
+      const address = i > 1 && headLink(msg);
+      if (address) {
+        leavingUntil = now() + 10000;
+        return location.assign(address);
+      }
+      await sleep(250);
+      if (job !== clickJob || !S.on) return;
+    }
+    ui.notice("Tombol tidak ditemukan");
+  }
+
+  // State
 
   function applyState(next) {
     const wasOn = S.on;
@@ -429,7 +696,8 @@
   function adoptState(msg) {
     if (!Number.isFinite(msg.a) || msg.a <= S.a) return;
     if (msg.mode !== "percent" && msg.mode !== "offset") return;
-    applyState({ on: !!msg.on, mode: msg.mode, a: msg.a });
+    const click = CLICK_MODES.includes(msg.click) ? msg.click : "off";
+    applyState({ on: !!msg.on, mode: msg.mode, click, a: msg.a });
   }
 
   function changeState(patch) {
@@ -439,10 +707,10 @@
     store("state", msg);
   }
 
-  // ------------------------------------------------------------------ tampilan
+  // Interface
   //
-  // Gaya dipasang lewat el.style (bukan <style>) dan tanpa innerHTML, supaya
-  // tetap jalan di situs dengan aturan keamanan (CSP) yang ketat.
+  // Styled through el.style (no <style>) and built without innerHTML so it works
+  // on sites with a strict Content Security Policy.
 
   const ui = (() => {
     const make = (tag, style, text) => {
@@ -489,6 +757,8 @@
       color: "#fff",
       boxShadow: "0 0 0 1px rgba(255,255,255,.22), 0 4px 14px rgba(0,0,0,.35)",
       font: "600 14px/1 -apple-system, system-ui, sans-serif",
+      minWidth: "44px",
+      maxWidth: "calc(100vw - 24px)",
       userSelect: "none",
       webkitUserSelect: "none",
     });
@@ -496,9 +766,15 @@
     const dot = make("span", { width: "9px", height: "9px", borderRadius: "50%" });
     const label = make("span", {});
     const mode = make("button", { ...button, borderLeft: "1px solid rgba(255,255,255,.2)" });
-    mode.style.borderRadius = "0 22px 22px 0";
+    const click = make("button", { ...button, borderLeft: "1px solid rgba(255,255,255,.2)" });
+    mode.style.borderRadius = "0";
+    click.style.borderRadius = "0 22px 22px 0";
+    Object.assign(label.style, { overflow: "hidden", textOverflow: "ellipsis" });
+    toggle.style.minWidth = "0";
+    toggle.style.flex = "1 1 auto";
+    mode.style.flexShrink = click.style.flexShrink = dot.style.flexShrink = "0";
     toggle.append(dot, label);
-    bar.append(toggle, mode);
+    bar.append(toggle, mode, click);
     host.attachShadow({ mode: "open" }).append(bar);
 
     function render() {
@@ -506,7 +782,9 @@
       const linked = peers.size > 0;
       dot.style.display = S.on ? "block" : "none";
       dot.style.background = linked ? "#3ddc84" : "#ffb84d";
-      label.textContent = !S.on ? "⇅" : linked ? "Sinkron aktif" : "Menunggu jendela lain";
+      label.textContent = !S.on
+        ? "⇅"
+        : note || (linked ? "Sinkron aktif" : "Menunggu jendela lain");
       label.style.fontSize = S.on ? "14px" : "20px";
       bar.style.opacity = S.on ? "1" : "0.6";
       toggle.setAttribute("aria-label", S.on ? "Matikan sinkron scroll" : "Nyalakan sinkron scroll");
@@ -517,11 +795,33 @@
         "aria-label",
         S.mode === "percent" ? "Mode persen, ganti ke jarak tetap" : "Mode jarak tetap, ganti ke persen",
       );
+      click.style.display = S.on ? "flex" : "none";
+      click.textContent = { off: "Klik: mati", next: "Klik: next", all: "Klik: semua" }[S.click];
+      click.setAttribute(
+        "aria-label",
+        {
+          off: "Sinkron klik mati, ganti ke tombol next dan previous saja",
+          next: "Sinkron klik untuk next dan previous, ganti ke semua tombol",
+          all: "Sinkron klik untuk semua tombol, matikan",
+        }[S.click],
+      );
       fit();
     }
 
-    // Posisi disimpan sebagai pecahan layar supaya cocok di lebar jendela apa
-    // pun, lalu dibatasi agar panel tidak pernah keluar layar.
+    let note = "";
+    let noteTimer = 0;
+    function notice(text) {
+      note = text;
+      clearTimeout(noteTimer);
+      noteTimer = setTimeout(() => {
+        note = "";
+        render();
+      }, 3000);
+      render();
+    }
+
+    // Stored as a fraction of the screen to fit any window width, then clamped so
+    // the panel never leaves the screen.
     let spot = null;
     function fit() {
       if (!spot) return;
@@ -566,14 +866,17 @@
       });
     onTap(toggle, () => changeState({ on: !S.on }));
     onTap(mode, () => changeState({ mode: S.mode === "percent" ? "offset" : "percent" }));
+    onTap(click, () =>
+      changeState({ click: CLICK_MODES[(CLICK_MODES.indexOf(S.click) + 1) % CLICK_MODES.length] }),
+    );
 
     window.addEventListener("beforeprint", () => (host.style.display = "none"));
     window.addEventListener("afterprint", () => (host.style.display = ""));
 
-    return { host, render, move };
+    return { host, render, move, notice };
   })();
 
-  // -------------------------------------------------------------------- mulai
+  // Start
 
   const quiet = { capture: true, passive: true };
   const onOwnUi = (e) => e.composedPath().includes(ui.host);
@@ -596,6 +899,7 @@
     }, quiet);
   }
   document.addEventListener("scroll", onScroll, quiet);
+  window.addEventListener("click", onClick, quiet);
 
   function wake() {
     if (document.hidden) return;
@@ -605,14 +909,18 @@
     beat();
   }
   document.addEventListener("visibilitychange", wake);
-  window.addEventListener("pageshow", (e) => e.persisted && wake());
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    leavingUntil = 0;
+    wake();
+  });
   window.addEventListener("pagehide", closeChannel);
 
   (async () => {
     listenStorage();
     ui.render();
     await pull("place", "state");
-    anchor = null; // halaman baru: ikut titik nol jendela lain, jangan melompat
+    anchor = null; // new page: adopt the other window's zero point instead of jumping
     wake();
     beatLoop();
   })();

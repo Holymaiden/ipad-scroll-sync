@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-iPadOS%2015.4%2B-000000" alt="iPadOS 15.4 or later">
   <img src="https://img.shields.io/badge/browser-Safari-006CFF" alt="Safari">
-  <img src="https://img.shields.io/badge/version-1.0.0-3ddc84" alt="Version 1.0.0">
+  <img src="https://img.shields.io/badge/version-1.1.0-3ddc84" alt="Version 1.1.0">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
 </p>
 
@@ -26,6 +26,7 @@ Useful for reading a text beside its translation, comparing two versions of a do
 - **Works both ways.** Whichever window you touch leads, and the other follows.
 - **Works across sites.** The two windows can show pages from different websites.
 - **Two modes.** Match by percentage for pages of different lengths, or by distance for pages that line up.
+- **Syncs Next and Previous.** Optionally, pressing Next in one window presses the matching button in the other, even on a different site or in another language.
 - **Handles web apps.** Pages that scroll an inner panel instead of the whole page are supported.
 - **Stays out of the way.** One small button, which you can drag anywhere on the screen.
 - **No Mac, Xcode or developer account needed.** It runs in a free userscript manager.
@@ -63,6 +64,10 @@ You can also download the file and save it to the folder from step 1. Keep the `
 | **Menunggu jendela lain** (orange dot) | Waiting for a second window. |
 | **Persen** | Percentage mode. Tap to switch to distance mode. |
 | **Jarak** | Distance mode. Tap to switch to percentage mode. |
+| **Klik: mati** | Click sync is off (default). Tap to sync Next and Previous. |
+| **Klik: next** | Only Next and Previous are synced. Tap to sync all buttons. |
+| **Klik: semua** | All matching buttons are synced. Tap to turn click sync off. |
+| **Tombol tidak ditemukan** | No matching button was found in this window. |
 
 ### Modes
 
@@ -73,6 +78,16 @@ You can also download the file and save it to the folder from step 1. Keep the `
 
 Distance mode counts from wherever both pages are when you switch it on. To realign them, turn syncing off, scroll each page into place, and turn it on again.
 
+### Click sync
+
+With **Klik: next**, the script looks for the other page's own Next or Previous button, so the two pages do not need the same layout. This is the recommended setting for reading chapters side by side.
+
+**Klik: semua** also mirrors other buttons and links, matched by position on the same page or by label. Use it with care: if both windows are signed in to the same account, actions such as Like or Delete happen twice.
+
+Forms that submit data (POST), downloads and links that open a new tab are never mirrored.
+
+If the windows end up on different chapters, turn click sync off, open the right page in each window, and turn it on again.
+
 ## How it works
 
 Windows showing the same site talk through a `BroadcastChannel`. Windows on different sites exchange positions through the userscript manager's storage, listening for changes where possible and polling where not.
@@ -81,6 +96,7 @@ Only the window being scrolled by the user sends its position. Each time a windo
 
 ## Limitations
 
+- Click sync needs a real button or link. Swipes and tap zones on an image are not mirrored.
 - Safari does not let extensions arrange windows on iPad, so you have to place them side by side yourself.
 - PDFs opened in Safari are not expected to sync.
 - On pages that keep loading content as you scroll, percentage mode drifts because the page length changes.
@@ -88,7 +104,7 @@ Only the window being scrolled by the user sends its position. Each time a windo
 
 ## Privacy
 
-The script makes no network requests and collects nothing. It stores only its settings, the button position and the latest scroll position, all on your iPad.
+The script makes no network requests and collects nothing. It stores only its settings, the button position, the latest scroll position and the last synced click (button label and page address), all on your iPad.
 
 ## License
 
